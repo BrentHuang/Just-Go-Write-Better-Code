@@ -48,7 +48,7 @@ func main() {
 }
 ```
 
-与外部系统（文件配置项、数据库、网络传输）对接时尽量使用 `time.Time` 和 `time.Duration`。当不能使用 `time.Time` 时，请使用 `string` 和 RFC 3339 中定义的格式时间戳；当不能使用 `time.Duration` 时，请使用 `int` 或 `float64`，并在字段名称中包含单位，例如字段名为 IntervalMillis，而不是 Interval。
+与外部系统（文件配置项、数据库、网络传输）对接时尽量使用 `time.Time` 和 `time.Duration`。当不能使用 `time.Time` 时，请使用 `string`，取值遵循 RFC 3339 规范的时间戳；当不能使用 `time.Duration` 时，请使用 `int` 或 `float64`，并在字段名称中包含单位，例如字段名为 IntervalMillis，而不是 Interval。
 
 ### 时间分量
 
@@ -207,7 +207,7 @@ func main() {
 }
 ```
 
-[func LoadLocation(name string) (*Location, error)](https://pkg.go.dev/time#LoadLocation) 加载指定时区（需时区数据库）：
+[func LoadLocation(name string) (*Location, error)](https://pkg.go.dev/time#LoadLocation) 加载指定时区（需时区数据库）：【时区数据库在哪里呢？todo】
 
 ```go
 func main() {
@@ -268,16 +268,18 @@ func main() {
 [time.Timer](https://pkg.go.dev/time#Timer) 一次性定时器，支持手动停止、重置。用 [func NewTimer(d Duration) *Timer](https://pkg.go.dev/time#NewTimer) 创建。
 
 - [func (t *Timer) Stop() bool](https://pkg.go.dev/time#Timer.Stop) 阻止 Timer 触发（即不再向其 Channel C 发送当前时间，也不再执行 AfterFunc 注册的函数）。返回 true：Stop 成功，Stop 前 Timer 处于活动状态且尚未触发；返回 false：Timer 已触发或已停止。Stop 返回 false 时不能假设 Timer 的接收操作（`<-timer.C`）或 AfterFunc 注册的函数已经完成
-- [func (t *Timer) Reset(d Duration) bool](https://pkg.go.dev/time#Timer.Reset) 重置过期时间为 d 后重新计时。返回 true:重置前 Timer 处于活动状态且尚未触发；返回 false：重置前 Timer 已触发或已停止。
+- [func (t *Timer) Reset(d Duration) bool](https://pkg.go.dev/time#Timer.Reset) 重置过期时间为 d 后重新计时。返回 true：重置前 Timer 处于活动状态且尚未触发；返回 false：重置前 Timer 已触发或已停止。
 
 为避免旧事件残留，建议总是先调用 Stop 再调用 Reset：
 
 ```go
 if !timer.Stop() {
-    // 如果 Stop 返回 false，说明定时器已经触发
-    // 需要“排空”可能已经发生的事件，例如从 Channel 中尝试接收一次
-    <-timer.C      // 对于 Timer.C 场景
-    // 对于 AfterFunc，需要使用额外的同步机制（如 done Channel），或者让回调函数具备幂等性，或者使用原子标志避免重复执行带来的副作用
+    // Stop 返回 false 有两种情况：已触发，或已被停止。
+    // 应该用非阻塞的 select 排空可能残留的旧事件
+    select {
+    case <-timer.C: // 有值就排空旧事件（对于 Timer.C 场景）
+    default:        // 无值（或值尚未送达）则不阻塞，直接跳过
+    }
 }
 timer.Reset(d)
 ```
@@ -298,7 +300,6 @@ func main() {
    default:
    }
   }
-
   // 重置等待时长
   timer.Reset(time.Duration(i+1) * time.Second)
   <-timer.C
@@ -338,6 +339,13 @@ func main() {
  defer timer.Stop()
 
  for {
+  // 先停止并排空可能残留的旧事件，再复用同一个定时器
+  if !timer.Stop() {
+   select {
+   case <-timer.C: // 排空上次可能残留的事件，避免下次 select 秒超时
+   default:
+   }
+  }
   timer.Reset(3 * time.Second) // 每次循环复用同一个定时器
 
   select {
@@ -370,7 +378,7 @@ func main() {
 }
 ```
 
-[func AfterFunc(d Duration, f func()) *Timer](https://pkg.go.dev/time#AfterFunc) 用于在指定的时间间隔之后启动一个新的 Goroutine 来执行用户提供的函数 f，调用 AfterFunc 后立即返回，不会等待函数 f 执行才返回。返回的 `*Timer` 定时器可以被终止（Stop）或重置（Reset）。
+[func AfterFunc(d Duration, f func()) *Timer](https://pkg.go.dev/time#AfterFunc) 用于在指定的时间间隔之后启动一个新的 Goroutine 来执行用户提供的回调函数 f，调用 AfterFunc 本身会立即返回，不会等待 f 执行完。返回的 `*Timer` 定时器可以被终止（Stop）或重置（Reset），但其 C 字段为 nil。
 
 ```go
 func init() {
@@ -409,3 +417,7 @@ func main() {
  slog.Info("Goroutine 信息", "count", runtime.NumGoroutine())
 }
 ```
+
+注意：AfterFunc 不会往 Channel C 发值，因此无法像 Timer.C 那样通过 `select` 排空旧事件。Stop 返回 false（回调已触发/可能仍在执行）时，Reset 又可能让回调重复执行，必须使用额外的同步机制：用一个 done Channel 或 sync.WaitGroup 确保回调结束后再 Reset，或让回调具备幂等性，或用原子标志（`atomic.Bool`）避免重复执行的副作用。
+
+todo 上面是什么意思？

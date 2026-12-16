@@ -19,7 +19,7 @@ CPU 多级缓存结构：寄存器 -> L1/L2/L3 缓存 -> 主存（内存）
 
 内存可见性问题：Goroutine A 修改变量，Goroutine B 迟迟看不到新值（数据还在 A 的 CPU 缓存中，还没通过 MESI 协议刷到主存或同步到 B 的 CPU 缓存）
 
-指令乱序问题：Goroutine A 写 `data=42; flag=true`，Goroutine B 可能先看到 `flag=true` 再看到 `data=42`，导致读到 data 旧值
+指令乱序问题：Goroutine A 写 `data=42; flag=true`，Goroutine B 可能先看到 `flag=true` 再看到 `data=42`，导致读到 data 旧值。
   
 ```go
 // Goroutine A（核心 A）:
@@ -156,10 +156,11 @@ func modern() {
 - key 只写入一次但读取多次（如只增长的缓存）
 - 多个协程读写的 key 集合不相交
 
-在这两种情况下，与使用单独的 Mutex 或 RWMutex 的普通 Map 相比，使用 sync.Map 可以显著降低锁竞争。
+在这两种情况下，与使用单独的 Mutex 或 RWMutex + 普通 map 相比，使用 sync.Map 可以显著降低锁竞争。
 
-> [!NOTE]
-> sync.Map 仅在上述特定场景下才有性能优势。一般的并发场景下，`sync.RWMutex` 包装的普通 Map 可能更简单高效。
+旧版 sync.Map 不适高频写的根源是 O(N) 的全量晋升。Go 1.26 用 HashTrieMap（（并发哈希前缀树））替换了 read/dirty 双表机制，从根本上移除了这个瓶颈。
+
+新的写入路径不再锁定整张表，也不存在任何全量 Key 拷贝；它只通过细粒度锁，锁定哈希树上目标路径上的极少数内部节点。这意味着过去“写一个新 key 就可能触发全局阻塞”的问题已经消失。基准测试显示，在新的架构下，sync.Map 在高频写场景中的表现已经优于传统的 RWMutex + map。
 
 sync.Map 的零值是一个空的 Map，可以直接使用。
 
@@ -252,7 +253,6 @@ Go 的静态检查工具 go vet 有一个 -copylocks 检查器，它会扫描所
 
 - Mutex 的零值是有效的未锁定状态
 - Lock 的时候如果 Mutex 被占用了，则协程会阻塞直到 Mutex 可用
-- 被锁定的 Mutex 不与特定协程关联，允许一个协程 Lock，然后在另一个协程 Unlock
 - Unlock 不能在未加锁时调用，否则引发 panic
 - 临界区要尽可能小，不要持有锁做 IO、网络请求等耗时操作
 
@@ -367,6 +367,18 @@ func main() {
 
 注意：加锁的范围（即临界区）应该尽可能小，否则会失去并发优势。
 
+#### 两种模式：性能与公平的权衡
+
+sync.Mutex 的 state 字段中有一个独立的 mutexStarving 位，用于标记当前所处的模式。
+
+正常模式 (Normal Mode)：追求吞吐量
+这是默认模式，核心目标是高吞吐。当锁被释放时，它会唤醒等待队列头部的 Goroutine，但这个被唤醒的 Goroutine 并不会直接获得锁，而是需要和新到达的 Goroutine 一起竞争。问题在于，新来的 Goroutine 有巨大优势：它已经在 CPU 上运行，而刚被唤醒的那个还需要调度。因此，新来的 Goroutine 很容易“插队”抢走锁，导致被唤醒者反复失败，可能被“饿死”。但正常模式允许一个 Goroutine 连续多次获取锁，这在无竞争或轻度竞争时性能极佳。
+
+饥饿模式 (Starvation Mode)：保证公平性
+当某个 Goroutine 的等待时间超过 1 毫秒（starvationThresholdNs = 1e6）时，Mutex 就会自动切换到饥饿模式。
+
+此模式下规则完全改变：锁的所有权会从解锁的 Goroutine 直接“递交”给等待队列的头部，新来的 Goroutine 即使看到锁是空闲的，也不准尝试获取或自旋，必须老老实实排到队尾。这彻底杜绝了“插队”，保证了严格的 FIFO 公平性，解决了长尾延迟问题。当等待队列为空，或队首 Goroutine 的等待时间已小于 1 毫秒时，Mutex 会自动切换回正常模式。
+
 ### sync.RWMutex
 
 [sync.RWMutex](https://pkg.go.dev/sync#RWMutex) 读写互斥锁：RWMutex 可以由任意数量的读者或单个写者持有，可同时加多个读锁，但读写、写写互斥，适合读多写少场景（缓存、配置）。常用方法：
@@ -429,7 +441,7 @@ func Withdraw(amount int) bool {
 func deposit(amount int) { balance += amount }
 ```
 
-Go 官方文档明确禁止递归读锁（recursive read locking）。同一协程多次调用 `RLock()` 不保证安全，如果在两次 `RLock()` 之间有其他协程调用了 `Lock()`，则会死锁。
+Go 官方文档明确禁止递归读锁（recursive read locking）。同一协程多次调用 `RLock()` （中间没有 RUnlock）不保证安全，如果在两次 `RLock()` 之间有其他协程调用了 `Lock()`，则会死锁。
 
 ```go
 // Mutex 不可重入：同一个协程对同一把锁加锁两次，第二次会死锁
@@ -481,7 +493,25 @@ RWMutex 不会检查锁是谁持有的（它不记录协程 ID），所以：
 - 场景 A（无写者等待）：同一个协程连续调用两次 `RLock()` 是可以通过的，读锁计数会从 1 变成 2，此时递归是成功的
 - 场景 B（有写者等待）：如果在两次 `RLock()` 之间，有其他协程调用了 `Lock()` 正在排队，那么第二次 `RLock()` 就会被阻塞，导致死锁
   
-死锁的原因是 Go 的 RWMutex 遵循“写者优先”（Writer Preference）原则：一旦有写锁（`Lock`）被阻塞在队列里，系统会认为“写操作更重要，不能再让新的读操作插队了，否则写者永远拿不到锁”。因此，系统会把所有后续到来的 `RLock` 请求（无论来自哪个协程）全部拦截，让写者先走。正因为第二次 `RLock` 被拦截了，而你又持有第一次的 `RLock` 没释放，所以互相等待，形成死锁。
+死锁的原因是 Go 的 RWMutex 遵循“写者优先”（Writer Preference）原则：一旦有写锁（`Lock`）被阻塞在队列里，系统会认为“写操作更重要，不能再让新的读操作插队了，否则写者永远拿不到锁”。因此，系统会把所有后续到来的 `RLock` 请求（无论来自哪个协程）全部拦截，让写者先走。正因为第二次 `RLock` 被拦截了，而你又持有第一次的 `RLock` 没释放，所以互相等待，形成死锁。todo 一个 goroutine 加了读锁，另一个 goroutine 还能加写锁？
+
+#### RWMutex 的写优先设计
+
+sync.RWMutex 没有像 sync.Mutex 那样显式的“正常/饥饿模式”切换机制。但它通过一种“写优先” (Writer Priority) 的偏向性设计来防止写锁被饿死，实现思路与 Mutex 截然不同。多个读操作能共享，则依赖于一个原子计数器的巧妙的符号语义。
+
+RWMutex 的文档明确指出：“如果一个或多个读操作持有锁时，有 Goroutine 调用了 Lock（写锁），那么后续并发的 RLock（读锁）调用将会阻塞，直到写锁被获取并释放”。这意味着，一旦有写者在等待，新的读者就会被拦在门外，以此来保证写锁最终一定能拿到锁。
+
+多个 RLock 能同时成功，核心在于 RWMutex 内部的一个 atomic.Int32 类型的字段 readerCount。
+
+它的精妙之处在于：用正负号同时表达了“读者数量”和“写者是否在等待”两种状态。
+
+- 当 readerCount ≥ 0 时：它的值就是当前活跃读锁的数量。此时没有写者在等待，RLock 只需简单地通过原子操作将其 +1，即可成功获取读锁。这就是读锁的快路径，开销极小。
+- 当写者调用 Lock() 时：它会做一件关键的事——从 readerCount 中减去一个很大的常量 rwmutexMaxReaders（约 2^30）。这会使 readerCount 瞬间变成一个负数。这个负数的绝对值（大致）代表了写者正在等待的读者数量。
+- 当新的读者调用 RLock() 时：它依然会尝试原子 +1。如果加完之后的结果小于 0，就说明有写者在等待。此时，这个读者就不会获取锁成功，而是会在 readerSem 信号量上阻塞休眠，乖乖让路给写者。
+
+写者释放和读者释放的逻辑正好是“逆操作”与“收尾”的关系。
+
+“读写锁”可能比互斥锁更慢：这是一个重要的实践认知。由于 RWMutex 内部维护了更多状态（计数器、信号量、内嵌的 Mutex），其无竞争时的开销（快路径）本身就比 sync.Mutex 高。只有在读操作临界区足够大（例如达到微秒级或更长）且读远多于写的场景下，它允许多读并行的优势才能覆盖掉自身的管理开销。对于极短的临界区，直接用 sync.Mutex 往往性能更好。
 
 ### sync.Once
 
@@ -489,7 +519,7 @@ RWMutex 不会检查锁是谁持有的（它不记录协程 ID），所以：
 
 [func (o *Once) Do(f func())](https://pkg.go.dev/sync#Once.Do)：`sync.Once` 实例第一次调用 Do 时，会执行函数 f，后续调用 Do 方法时会直接返回（不管是不是执行同一个 f 函数）。如果 f 发生 panic，Do 会认为它已经返回。
 
-Do 只接受无参函数。如果你的初始化逻辑需要参数，就传入一个匿名函数，让匿名函数（闭包）去调用那个带参函数。
+Do 只接受无参函数。如果你的初始化逻辑需要参数，就传入一个匿名函数，让匿名函数去调用那个带参函数（闭包）。
 
 ```go
 var (
@@ -555,9 +585,78 @@ func main() {
 }
 ```
 
+Go 1.21+ 的进一步简化：可以使用 sync.OnceValue，连外部的 instance 变量都省了：
+
+```go
+var getInstance = sync.OnceValue(func() *Singleton {
+    return &Singleton{}
+})
+```
+
+sync.OnceValue 返回一个函数，多次调用只执行一次初始化并缓存结果，语义更内聚。
+
+#### sync.Once 的底层实现
+
+sync.Once 的底层实现巧妙地结合了原子操作和互斥锁，其核心是一种双重检查锁定（Double-Checked Locking）的变体。这种设计确保了函数 f 只执行一次，并且所有调用者（Do）都会等待该函数执行完毕后才返回。
+
+sync.Once 结构体定义：
+
+```go
+type Once struct {
+    _    noCopy // 防止在第一次使用后被复制
+    done atomic.Bool // 核心标志位，指示函数是否已执行
+    m    Mutex // 互斥锁，用于保护慢路径
+}
+```
+
+快路径 (Fast Path) —— 绝大多数调用者的路径
+
+```go
+func (o *Once) Do(f func()) {
+    if !o.done.Load() { // 原子读取 done 标志
+        // 慢路径：允许快路径内联，优化性能
+        o.doSlow(f)
+    }
+}
+```
+
+当一个 goroutine 调用 Do 时，它首先会原子地加载 done 标志。
+
+- 如果 done 为 true：说明函数 f 已经（或正在）被执行，调用者立即返回。整个过程无需任何锁，开销极小。
+- 如果 done 为 false：说明函数 f 可能尚未执行，调用者需要进入慢路径。
+
+这种设计使得在初始化完成后的所有并发调用，都只消耗一次原子读的开销，性能极高。
+
+慢路径 (Slow Path) —— 初始化及竞争时的路径
+
+```go
+func (o *Once) doSlow(f func()) {
+    o.m.Lock() // 获取互斥锁
+    defer o.m.Unlock()
+
+    if !o.done.Load() { // 双重检查：再次确认 done 标志
+        defer o.done.Store(true) // 延迟设置标志，确保 f 返回后才标记完成
+        f() // 执行目标函数
+    }
+}
+```
+
+慢路径的执行步骤是：
+
+1. 加锁 (o.m.Lock)：第一个进入慢路径的 goroutine 会获取到互斥锁，而后续的并发调用者会在此处阻塞等待。
+2. 双重检查 (if !o.done.Load())：第一个 goroutine 拿到锁后，必须再次检查 done 标志。因为从它执行快路径的原子读，到它成功获取锁之间，可能已经有其他 goroutine 完成了初始化并设置了标志。
+3. 执行并标记 (f(), o.done.Store(true))：如果二次检查确认 done 仍为 false，则执行函数 f。关键点在于，done 标志是在 f() 返回之后才被原子地设置为 true（通过 defer 实现）。
+
+一个常见的疑问是：为什么不用 atomic.CompareAndSwap (CAS) 来实现？比如：if o.done.CompareAndSwap(false, true) { f() }。这种实现是错误的，因为它违反了 sync.Once 的一个核心保证。
+
+Go 官方文档明确指出：Do 保证当它返回时，f 已经执行完毕。如果使用 CAS 方案，设想两个 goroutine 同时调用：
+
+- Goroutine A 赢得 CAS，开始执行 f()。
+- Goroutine B 的 CAS 失败，Do 立即返回，而此时 A 可能还在执行 f() 的中途。
+
 ### sync.Pool
 
-[sync.Pool](https://pkg.go.dev/sync#Pool) 对象池：缓存高频短期临时对象，复用内存，降低频繁创建销毁带来的 GC 压力。池内对象随时可能被 Go 运行时回收，故不能存放必须持久的数据。
+[sync.Pool](https://pkg.go.dev/sync#Pool) 对象池：缓存高频短期临时对象，复用内存，降低频繁创建销毁带来的 GC 压力。池内对象随时可能被 Go 运行时回收，故不能存放必须持久化的数据。
 
 核心方法：
 
@@ -947,7 +1046,6 @@ singleflight 的核心作用是将并发请求合并成单个请求，从而在�
 - [DoChan(key string, fn func() (interface{}, error)) <-chan Result](https://pkg.go.dev/golang.org/x/sync/singleflight#Group.DoChan)：异步执行，返回一个通道接收结果
 
 ```go
-
 import "golang.org/x/sync/singleflight"
 
 var sf singleflight.Group

@@ -36,7 +36,7 @@ func main() {
 // googleDNS: 8.8.8.8  --实现了 fmt.Stringer 接口，会使用自定义格式 [8 8 8 8]
 ```
 
-避免无限递归：在 `String() string` 方法内部不要直接或间接调用当前类型的 `fmt` 打印函数（如 `fmt.Sprintf("%v", p)`），否则会无限递归。
+避免无限递归：在 `String() string` 方法内部，不要用当前类型的值作为参数调用 `fmt` 包的打印函数，例如 `fmt.Sprintf("%v", p)`，打印 `p` 会自动调用 `String()`，而 `String()` 又在打印 `p`，从而无限循环下去。
 
 ```go
 type Person struct {

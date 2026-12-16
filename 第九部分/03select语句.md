@@ -1,6 +1,6 @@
-## select 语句
+## select-case 语句
 
-select 是 Go 中用于处理多个通道操作的控制结构，类似于 switch，但专门用于通道的读写。基本语法：
+select-case 是 Go 中用于同时监听多个通道读写操作的控制结构，类似于 switch-case，但专门用于通道。基本语法：
 
 ```go
 select {
@@ -15,7 +15,7 @@ default:
 }
 ```
 
-select 语句允许 Goroutine 同时等待多个通道操作，它会阻塞直到某个 case 就绪。多个 case 同时就绪时随机选择一个执行，然后在下一次外层循环（如果有）执行仍然就绪的 case。
+select 语句允许 Goroutine 同时等待多个通道操作，它会阻塞直到某个 case 就绪。多个 case 同时就绪时随机选择一个执行，然后在下一次外层循环时（如果有）执行仍然就绪的 case。
 
 ```go
 func main() {
@@ -206,7 +206,7 @@ func main() {
 }
 ```
 
-### 示例：二叉树的遍历和检查
+### 示例：二叉树的遍历和检查（这个例子跟 select 没关系吧？）
 
 ```go
 import (

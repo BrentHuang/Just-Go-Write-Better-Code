@@ -6,7 +6,7 @@ switch 语句从上到下检查 case，执行第一个与 switch 匹配的 case 
 switch 表达式/值 { // 这个 { 不能换行
 case 表达式1/值1:
     // 代码块，不需要加大括号
-case 表达式2/值2, 表达式3/值3: // 逗号分隔，或的关系
+case 表达式2/值2, 表达式3/值3: // 逗号分隔表示“或”的关系
     // 多个值匹配同一个代码块
 case 表达式4/值4:
     // 允许代码块为空
@@ -53,7 +53,7 @@ func main() {
 }
 ```
 
-允许 switch 是值，case 是表达式。switch 和 case 的本质是比较操作，表达式或值放在哪一侧均可。
+允许 switch 是值，case 是表达式，或者二者都是表达式。switch 和 case 的本质是比较操作，表达式或值放在哪一侧均可。
 
 示例 1:
 
@@ -151,7 +151,7 @@ func main() {
 
 fallthrough 仅能穿透到下一个相邻的 case 或 default，不会连续穿透。如果下一个 case 代码块同样以 fallthrough 结尾，则会继续穿透。也就是说，“穿透一步”的行为可以连续发生，但每一步都必须显式书写 fallthrough。
 
-fallthrough 不能出现在 switch 的最后一个 case 或 default 中（编译报错），因为没有下一个相邻的 case 或 default 可以穿透了。
+fallthrough 不能出现在 switch 的最后一个 case（无 default）或 default 中，会导致编译报错，因为没有下一个相邻的 case 或 default 可以穿透了。
 
 ```go
 func main() {

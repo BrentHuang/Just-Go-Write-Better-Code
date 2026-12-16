@@ -2,6 +2,10 @@
 
 context 是 Go 标准库中的一个包，用于跨 Goroutine 传递截止时间、取消信号、请求域数据，是控制 Goroutine 生命周期、实现超时/取消的标准方案。文档：<https://pkg.go.dev/context>
 
+Context 核心解决三件事：取消传播、超时控制、请求级元数据传递。“树形传播”结构意味着父 Context 取消时，所有子 Context 都会收到信号。
+
+Context 应只携带横切关注点（trace ID、认证信息等），业务参数应走显式参数。
+
 ### context.Context 接口
 
 ```go
@@ -32,9 +36,20 @@ type Context interface {
 - [func WithTimeout(parent Context, timeout time.Duration) (Context, CancelFunc)](https://pkg.go.dev/context#WithTimeout)：基于父 context 创建具有超时（相对时间）的上下文，超时后自动取消返回的上下文实例。等价于 `WithDeadline(parent, time.Now().Add(timeout))`
 - [func WithValue(parent Context, key, val any) Context](https://pkg.go.dev/context#WithValue)：基于父 context 创建存储键值对 key-val 的上下文，可以通过返回的上下文实例的 `Value()` 方法获取存储的 value
 
+cause 变体：[func WithCancelCause(parent Context) (ctx Context, cancel CancelCauseFunc)](https://pkg.go.dev/context#WithCancelCause)，withCancelCause 的行为类似于 WithCancel，但返回的是 CancelCauseFunc，而不是 CancelFunc。以非 nil 错误（“原因”）调用 cancel，会在 ctx 中记录该原因，然后可以通过 `Cause(ctx)` 获取该原因；以 nil 调用 cancel 会将原因设置为 `context.Canceled`。示例：
+
+```go
+ctx, cancel := context.WithCancelCause(parent)
+cancel(myError)
+ctx.Err() // returns context.Canceled
+context.Cause(ctx) // returns myError
+```
+
+另外还有 [func WithoutCancel(parent Context) Context](https://pkg.go.dev/context#WithoutCancel)：基于父 context 创建一个不可手动取消的上下文，返回的上下文实例的 `Done()` 通道永远不会关闭。这在需要忽略取消信号（如在处理请求时）时很有用。todo 官方文档，使用场景
+
 注意：
 
-- 链式派生，上下文不可变：每次基于父 context 调用 WithCancel、WithDeadline、WithTimeout、WithValue 返回的都是新的子上下文实例，形成上下文树，父 context 被取消时所有子上下文也会被取消
+- 链式派生，上下文不可变：每次基于父 context 调用 WithCancel、WithDeadline、WithTimeout、WithValue、WithoutCancel 返回的都是新的子上下文实例，形成上下文树，父 context 被取消时所有子上下文也会被取消
 - 只要调用了 WithCancel、WithDeadline、WithTimeout，就应在函数退出前调用返回的 `cancel()` 函数（通常用 `defer cancel()`）。即使上下文因超时等原因自动取消，手动调用 `cancel()` 也能确保及时释放资源，这是一种良好的实践
 - 所有派生上下文的 `Done()` 通道关闭条件相同：手动调用 cancel、超时/截止时间到达、或父上下文取消，以先发生者为准
 - Context 应作为函数的第一个参数，参数名通常叫 ctx，应始终传递有效的 Context 给函数，不要传递 `nil`
@@ -57,7 +72,7 @@ func (s *Service) DoSomething(ctx context.Context) error { ... }
 
 #### WithCancel 上下文取消 Goroutine 的执行
 
-通过 WithCancel 创建可取消的上下文，并将它传递给所有相关的 Goroutine。当需要取消所有操作时（例如用户中断请求），只需调用一次返回的 cancel 函数，所有监听该上下文 `Done()` 通道的 Goroutine 都会收到信号并优雅退出。
+通过 WithCancel 创建可取消的上下文，并将它传递给所有相关的 Goroutine。当需要取消所有操作时（例如用户中断请求），只需调用一次返回的 cancel 函数，所有监听该上下文 `Done()` 通道的 Goroutine 都会收到信号并优雅退出（广播）。
 
 ```go
 func worker(ctx context.Context, id int, wg *sync.WaitGroup) { // WaitGroup 不可复制，函数传参只能使用指针
@@ -413,6 +428,8 @@ func main() {
     ```
 
 #### WithTimeout 实现超时重试
+
+todo 这个例子应该是控制超时重试的总时间。超时重试可以仅用 time.After 就能实现。
 
 对于生产环境，推荐使用指数退避结合随机抖动的策略。
 
